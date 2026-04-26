@@ -11,10 +11,10 @@ For the single-robot demo path, use the saved map and AMCL for localization. Tha
 ## 1. Build And Source
 
 ```bash
-cd /home/ganesh/robot_ws
+cd /home/ganesh/Autonomous_RObot
 colcon build --packages-select donar_robot_description
 source /opt/ros/humble/setup.bash
-source /home/ganesh/robot_ws/install/setup.bash
+source /home/ganesh/Autonomous_RObot/install/setup.bash
 ```
 
 ## 2. Save The Map Once
@@ -22,13 +22,13 @@ source /home/ganesh/robot_ws/install/setup.bash
 If you are still creating the map live, save it with:
 
 ```bash
-ros2 run nav2_map_server map_saver_cli -f /home/ganesh/robot_ws/warehouse_map
+ros2 run nav2_map_server map_saver_cli -f /home/ganesh/Autonomous_RObot/warehouse_map
 ```
 
 This workspace already contains:
 
-- `/home/ganesh/robot_ws/warehouse_map.yaml`
-- `/home/ganesh/robot_ws/warehouse_map.pgm`
+- `/home/ganesh/Autonomous_RObot/warehouse_map.yaml`
+- `/home/ganesh/Autonomous_RObot/warehouse_map.pgm`
 
 ## 3. Localize On The Saved Map
 
@@ -36,7 +36,7 @@ Use the single-robot Nav2 launch to run Gazebo, load the saved map, start AMCL, 
 
 ```bash
 ros2 launch donar_robot_description single_robot_nav2.launch.py \
-  map:=/home/ganesh/robot_ws/warehouse_map.yaml \
+  map:=/home/ganesh/Autonomous_RObot/warehouse_map.yaml \
   use_rviz:=true
 ```
 
@@ -51,7 +51,7 @@ Use RViz `2D Goal Pose` clicks to create your shelf route file:
 
 ```bash
 ros2 run donar_robot_description capture_goal_poses.py --ros-args \
-  -p output_file:=/home/ganesh/robot_ws/src/donar_robot_description/config/warehouse_route.json
+  -p output_file:=/home/ganesh/Autonomous_RObot/src/donar_robot_description/config/warehouse_route.json
 ```
 
 Then in RViz:
@@ -62,14 +62,14 @@ Then in RViz:
 
 The package also includes an example route file:
 
-- [/home/ganesh/robot_ws/src/donar_robot_description/config/final_demo_goals.json](/home/ganesh/robot_ws/src/donar_robot_description/config/final_demo_goals.json)
+- [/home/ganesh/Autonomous_RObot/src/donar_robot_description/config/final_demo_goals.json](/home/ganesh/Autonomous_RObot/src/donar_robot_description/config/final_demo_goals.json)
 
 To run the built-in predefined goal points directly:
 
 ```bash
 ros2 launch donar_robot_description predefined_multi_goal.launch.py \
-  map:=/home/ganesh/robot_ws/warehouse_map.yaml \
-  goals_file:=/home/ganesh/robot_ws/src/donar_robot_description/config/final_demo_goals.json \
+  map:=/home/ganesh/Autonomous_RObot/warehouse_map.yaml \
+  goals_file:=/home/ganesh/Autonomous_RObot/src/donar_robot_description/config/final_demo_goals.json \
   use_rviz:=true
 ```
 
@@ -79,8 +79,8 @@ For the route only:
 
 ```bash
 ros2 launch donar_robot_description predefined_multi_goal.launch.py \
-  map:=/home/ganesh/robot_ws/warehouse_map.yaml \
-  goals_file:=/home/ganesh/robot_ws/src/donar_robot_description/config/warehouse_route.json \
+  map:=/home/ganesh/Autonomous_RObot/warehouse_map.yaml \
+  goals_file:=/home/ganesh/Autonomous_RObot/src/donar_robot_description/config/warehouse_route.json \
   use_rviz:=true
 ```
 
@@ -101,6 +101,51 @@ ros2 topic echo /amcl_pose --once
 ros2 topic list | grep mission
 ```
 
+The mission-planner logs now print in the same terminal as the `ros2 launch ...`
+command because `predefined_multi_goal.launch.py` starts
+`mission_planner.py` with `output="screen"`.
+
+New metric logs include:
+
+- per-goal completion time
+- goal completion rate
+- total mission time
+- total distance travelled from odometry
+
+Example output:
+
+```text
+Goal 'goal_3' reached in 12.48 seconds
+===== PERFORMANCE METRICS =====
+Goal Completion Rate: 100.00% (7/7)
+Total Mission Time: 96.31 sec
+Total Distance Travelled: 18.42 meters
+```
+
+If you want to monitor the mission from another terminal, either echo the
+status topic:
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/ganesh/Autonomous_RObot/install/setup.bash
+ros2 topic echo /mission_status
+```
+
+or redirect the launch logs and follow them:
+
+```bash
+ros2 launch donar_robot_description predefined_multi_goal.launch.py \
+  map:=/home/ganesh/Autonomous_RObot/warehouse_map.yaml \
+  goals_file:=/home/ganesh/Autonomous_RObot/src/donar_robot_description/config/warehouse_route.json \
+  use_rviz:=true > mission.log 2>&1
+```
+
+Then in another terminal:
+
+```bash
+tail -f mission.log
+```
+
 `mission_planner.py` is the Step 4 custom node. It already:
 
 - loads a queue of goal poses from JSON
@@ -108,4 +153,4 @@ ros2 topic list | grep mission
 - retries failed goals
 - publishes status on `/mission_status`
 - publishes RViz markers on `/mission_goals`
-
+- logs performance metrics for each mission run

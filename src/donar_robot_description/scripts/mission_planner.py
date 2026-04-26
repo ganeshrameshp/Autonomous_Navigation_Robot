@@ -10,6 +10,7 @@ import rclpy
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point, PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import Odometry
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -39,6 +40,7 @@ class MissionPlanner(Node):
         self.declare_parameter("start_from_nearest_goal", False)
         self.declare_parameter("skip_goal_count", 0)
         self.declare_parameter("optimize_route_order", False)
+        self.declare_parameter("odom_topic", "/donar_robot/odometry")
 
         self.use_sim_time = bool(self.get_parameter("use_sim_time").value)
         self.goals_file = Path(self.get_parameter("goals_file").value)
@@ -69,6 +71,7 @@ class MissionPlanner(Node):
         self.optimize_route_order = bool(
             self.get_parameter("optimize_route_order").value
         )
+        odom_topic = str(self.get_parameter("odom_topic").value)
 
         marker_qos = QoSProfile(depth=1)
         marker_qos.reliability = ReliabilityPolicy.RELIABLE
@@ -84,6 +87,13 @@ class MissionPlanner(Node):
         self._initial_pose_received = not self.wait_for_initial_pose
         self._localized_pose_received = False
         self._goals = []
+        self.total_goals = 0
+        self.success_count = 0
+        self.goal_timings: list[dict[str, float | str]] = []
+        self.mission_start_time = None
+        self.prev_x = None
+        self.prev_y = None
+        self.total_distance = 0.0
         self._last_status = None
         self._current_pose_xy = None
         self._clock_wait_reported = set()
@@ -100,6 +110,12 @@ class MissionPlanner(Node):
             PoseWithCovarianceStamped,
             amcl_pose_topic,
             self._handle_amcl_pose,
+            10,
+        )
+        self._odom_sub = self.create_subscription(
+            Odometry,
+            odom_topic,
+            self.odom_callback,
             10,
         )
         self._goal_markers_timer = self.create_timer(1.0, self._republish_goal_markers)
@@ -149,6 +165,17 @@ class MissionPlanner(Node):
             return
         self._initial_pose_received = True
         self._publish_status({"state": "LOCALIZED"})
+
+    def odom_callback(self, msg: Odometry) -> None:
+        x = float(msg.pose.pose.position.x)
+        y = float(msg.pose.pose.position.y)
+
+        if self.prev_x is not None and self.prev_y is not None:
+            dist = ((x - self.prev_x) ** 2 + (y - self.prev_y) ** 2) ** 0.5
+            self.total_distance += dist
+
+        self.prev_x = x
+        self.prev_y = y
 
     def _load_goals(self) -> list[dict]:
         if not self.goals_file.exists():
@@ -439,6 +466,42 @@ class MissionPlanner(Node):
                 self._clock_wait_reported.add(label)
             time.sleep(0.1)
 
+    def _reset_performance_metrics(self) -> None:
+        self.success_count = 0
+        self.goal_timings = []
+        self.mission_start_time = None
+        self.total_distance = 0.0
+
+    def _log_performance_metrics(self) -> None:
+        mission_end_time = time.time()
+        total_mission_time = (
+            mission_end_time - self.mission_start_time
+            if self.mission_start_time is not None
+            else 0.0
+        )
+        goal_rate = (
+            (self.success_count / self.total_goals) * 100.0
+            if self.total_goals > 0
+            else 0.0
+        )
+
+        self.get_logger().info("===== PERFORMANCE METRICS =====")
+        self.get_logger().info(
+            f"Goal Completion Rate: {goal_rate:.2f}% "
+            f"({self.success_count}/{self.total_goals})"
+        )
+        self.get_logger().info(
+            f"Total Mission Time: {total_mission_time:.2f} sec"
+        )
+        self.get_logger().info(
+            f"Total Distance Travelled: {self.total_distance:.2f} meters"
+        )
+        for entry in self.goal_timings:
+            self.get_logger().info(
+                f"Goal {entry['goal_name']}: {entry['duration_sec']:.2f} sec "
+                f"[{entry['result']}]"
+            )
+
     def _run_mission(self) -> None:
         try:
             self._wait_for_clock(self, "mission_planner")
@@ -456,6 +519,8 @@ class MissionPlanner(Node):
             goals = self._rotate_goals_to_nearest_start(goals)
             goals = self._optimize_route_order(goals)
             self._goals = goals
+            self.total_goals = len(goals)
+            self._reset_performance_metrics()
             self._publish_goal_markers(goals)
             self._publish_status({"state": "STARTING", "goal_count": len(goals)})
 
@@ -466,12 +531,14 @@ class MissionPlanner(Node):
 
             self._wait_for_nav2_active()
             self._publish_status({"state": "ACTIVE"})
+            self.mission_start_time = time.time()
 
             for index, goal in enumerate(goals):
                 goal_name = str(goal.get("name", f"goal_{index}"))
                 success = False
 
                 for attempt in range(1, self.max_retries + 2):
+                    goal_start_time = time.time()
                     self._publish_status(
                         {
                             "state": "RUNNING",
@@ -484,8 +551,20 @@ class MissionPlanner(Node):
                     success, result_text = self._send_goal_and_wait(
                         self._make_pose(goal, index)
                     )
+                    goal_end_time = time.time()
+                    goal_duration = goal_end_time - goal_start_time
                     if success:
-                        success = True
+                        self.success_count += 1
+                        self.goal_timings.append(
+                            {
+                                "goal_name": goal_name,
+                                "duration_sec": goal_duration,
+                                "result": result_text,
+                            }
+                        )
+                        self.get_logger().info(
+                            f"Goal '{goal_name}' reached in {goal_duration:.2f} seconds"
+                        )
                         self._publish_status(
                             {
                                 "state": "SUCCEEDED",
@@ -495,6 +574,19 @@ class MissionPlanner(Node):
                             }
                         )
                         break
+
+                    if attempt > self.max_retries:
+                        self.goal_timings.append(
+                            {
+                                "goal_name": goal_name,
+                                "duration_sec": goal_duration,
+                                "result": result_text,
+                            }
+                        )
+                        self.get_logger().warn(
+                            f"Goal '{goal_name}' failed after {goal_duration:.2f} seconds "
+                            f"with result {result_text}"
+                        )
 
                     self._publish_status(
                         {
@@ -517,10 +609,13 @@ class MissionPlanner(Node):
                             "goal_name": goal_name,
                         }
                     )
+                    self._log_performance_metrics()
                     return
 
             self._publish_status({"state": "COMPLETED"})
+            self._log_performance_metrics()
         except Exception as exc:
+            self._log_performance_metrics()
             self._publish_status({"state": "FAILED", "reason": str(exc)})
 
 
